@@ -60,4 +60,34 @@ describe("LogoutLink Component", () => {
     expect(button).toHaveClass("test-class");
     expect(button).toBeDisabled();
   });
+
+  it("calls the onClick prop as well as logout", () => {
+    const handleClick = vi.fn();
+    render(<LogoutLink onClick={handleClick}>Logout</LogoutLink>);
+
+    fireEvent.click(screen.getByRole("button", { name: "Logout" }));
+
+    expect(handleClick).toHaveBeenCalledTimes(1);
+    expect(mockLogout).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes redirectUrl and allSessions to logout without adding them to the button", () => {
+    render(
+      <LogoutLink redirectUrl="https://example.com/bye" allSessions>
+        Logout
+      </LogoutLink>,
+    );
+
+    const button = screen.getByRole("button", { name: "Logout" });
+    fireEvent.click(button);
+
+    expect(mockLogout).toHaveBeenCalledWith({
+      redirectUrl: "https://example.com/bye",
+      allSessions: true,
+    });
+    expect(button).not.toHaveAttribute("redirecturl");
+    expect(button).not.toHaveAttribute("redirectUrl");
+    expect(button).not.toHaveAttribute("allsessions");
+    expect(button).not.toHaveAttribute("allSessions");
+  });
 });
