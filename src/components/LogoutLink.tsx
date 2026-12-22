@@ -2,24 +2,29 @@ import React, { useCallback } from "react";
 import { useKindeAuth } from "../hooks/useKindeAuth";
 import { LogoutLinkProps } from "../state/types";
 
-export function LogoutLink({ children, ...props }: LogoutLinkProps) {
+export function LogoutLink({
+  children,
+  redirectUrl,
+  allSessions,
+  onClick,
+  ...props
+}: LogoutLinkProps) {
   const auth = useKindeAuth();
 
   const logout = useCallback(async () => {
     auth.logout({
-      redirectUrl: props.redirectUrl,
-      allSessions: props.allSessions,
+      redirectUrl,
+      allSessions,
     });
-  }, [auth, props.redirectUrl, props.allSessions]);
+  }, [auth, redirectUrl, allSessions]);
+
+  const handleClick = (event: React.MouseEvent<HTMLButtonElement>) => {
+    onClick?.(event);
+    logout();
+  };
 
   return (
-    <button
-      type="button"
-      {...props}
-      onClick={() => {
-        logout();
-      }}
-    >
+    <button type="button" {...props} onClick={handleClick}>
       {children}
     </button>
   );
