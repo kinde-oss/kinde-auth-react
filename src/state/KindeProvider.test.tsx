@@ -1077,6 +1077,26 @@ describe("step-up authentication", () => {
     );
   });
 
+  it("leaves navigation to a custom onSuccess after a step-up", async () => {
+    const popup = capturePopupHandler();
+    exchangeAuthCodeMock.mockResolvedValue({ success: true });
+    const onSuccess = vi.fn();
+    await renderProvider({ onSuccess });
+    await act(() => ctx!.stepUp({ acr: "mfa" }));
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+
+    const { state } = (
+      stepUpMock.mock.calls[0] as unknown as [string, { state: string }]
+    )[1];
+    await act(() => popup.handle!(new URLSearchParams({ code: "c", state })));
+
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    expect(onSuccess.mock.calls[0][1]).toMatchObject({
+      returnTo: "/settings/payouts?tab=bank",
+    });
+    expect(replaceStateSpy).not.toHaveBeenCalled();
+  });
+
   it("passes the domain to the authentication context helpers", async () => {
     await renderProvider();
 
@@ -1110,5 +1130,81 @@ describe("step-up authentication", () => {
       "https://test.kinde.com",
       expect.objectContaining({ acr: "phr", maxAge: undefined }),
     );
+  });
+});
+
+describe("inline callbacks and popupOptions", () => {
+  const originalLocation = window.location;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    checkAuthMock.mockReset().mockResolvedValue({ success: true } as never);
+    getUserProfileMock.mockReset().mockResolvedValue(undefined);
+    navigateToKindeMock.mockReset();
+    exchangeAuthCodeMock.mockReset().mockResolvedValue({ success: true });
+    Object.defineProperty(window, "location", {
+      value: {
+        origin: "http://localhost:3000",
+        href: "http://localhost:3000/",
+        pathname: "/",
+        search: "",
+      },
+      writable: true,
+      configurable: true,
+    });
+  });
+
+  afterEach(() => {
+    Object.defineProperty(window, "location", {
+      value: originalLocation,
+      writable: true,
+      configurable: true,
+    });
+  });
+
+  it("keeps the context functions stable and uses the latest props", async () => {
+    const contexts: KindeContextProps[] = [];
+    const Consumer = () => {
+      contexts.push(useContext(KindeContext) as KindeContextProps);
+      return null;
+    };
+    const app = (onSuccess: () => void, width: number) => (
+      <KindeProvider
+        clientId="client"
+        domain="https://example.com"
+        redirectUri="http://localhost:3000/callback"
+        callbacks={{ onSuccess }}
+        popupOptions={{ width }}
+        forceChildrenRender
+      >
+        <Consumer />
+      </KindeProvider>
+    );
+    const firstOnSuccess = vi.fn();
+    const latestOnSuccess = vi.fn();
+    const { rerender } = render(app(firstOnSuccess, 100));
+    await waitFor(() => expect(contexts.at(-1)?.isLoading).toBe(false));
+
+    const before = contexts.at(-1)!;
+    rerender(app(firstOnSuccess, 200));
+    const after = contexts.at(-1)!;
+    expect(after).toBe(before);
+
+    await act(() => before.login());
+    const { popupOptions, handleResult } = navigateToKindeMock.mock.calls[0][0];
+    expect(popupOptions).toEqual({ width: 200 });
+
+    // The callbacks change while the popup is open.
+    rerender(app(latestOnSuccess, 200));
+    getUserProfileMock.mockResolvedValue({ id: "user_1" } as never);
+    const state = Buffer.from(
+      JSON.stringify({ kinde: { event: "login" } }),
+    ).toString("base64url");
+    const latestContext = contexts.at(-1);
+    await act(() => handleResult(new URLSearchParams({ code: "code", state })));
+
+    expect(latestOnSuccess).toHaveBeenCalledTimes(1);
+    expect(latestOnSuccess.mock.calls[0][2]).toBe(latestContext);
+    expect(firstOnSuccess).not.toHaveBeenCalled();
   });
 });
