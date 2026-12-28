@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
-import { MemoryStorage } from "@kinde/js-utils";
+import { MemoryStorage, StorageKeys } from "@kinde/js-utils";
 import React, { useEffect, useState } from "react";
 import { KindeProvider } from "./KindeProvider";
 import { useKindeAuth } from "../hooks/useKindeAuth";
@@ -15,18 +15,14 @@ const redirectUri = "http://localhost:3000/callback";
 const encode = (value: object) =>
   Buffer.from(JSON.stringify(value)).toString("base64url");
 
-const tokenResponse = (
-  version: number,
-  email = "ada@example.com",
-  idTokenVersion = version,
-) => {
+const tokenResponse = (version: number, email = "ada@example.com") => {
   const exp = Math.floor(Date.now() / 1000) + 3600;
   const jwt = (claims: object) =>
     `${encode({ alg: "RS256", typ: "JWT" })}.${encode({ sub: "user_1", exp, ...claims })}.signature`;
   return {
     access_token: jwt({ version }),
     id_token: jwt({
-      version: idTokenVersion,
+      version,
       email,
       given_name: "Ada",
       family_name: "Lovelace",
@@ -36,8 +32,6 @@ const tokenResponse = (
   };
 };
 
-// Many short waits: React holds updates back until an act() ends, so one long
-// wait would hide a loop.
 // An effect that loops stops here, so a failing test cannot disturb the others.
 const maxEffectRuns = 20;
 
@@ -45,6 +39,8 @@ const versionOf = (token?: string) =>
   token &&
   JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString()).version;
 
+// Many short waits: React holds updates back until an act() ends, so one long
+// wait would hide a loop.
 const settle = async () => {
   for (let i = 0; i < 40; i++) {
     await act(async () => {
@@ -221,32 +217,37 @@ describe("KindeProvider when an effect refreshes the token", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  // Writes one token to the store. A refresh writes several, so another write
+  // could update the page and hide that this token is not checked.
   it.each([
-    ["access", "getAccessToken", () => tokenResponse(2, undefined, 1)],
-    ["ID", "getIdToken", () => tokenResponse(1, undefined, 2)],
+    [
+      "access",
+      "getAccessToken",
+      StorageKeys.accessToken,
+      tokenResponse(2).access_token,
+    ],
+    ["ID", "getIdToken", StorageKeys.idToken, tokenResponse(2).id_token],
   ] as const)(
-    "still tells the app when only the %s token changes",
-    async (_name, getToken, nextTokens) => {
-      let tokens = tokenResponse(1);
+    "tells the app when only the %s token changes",
+    async (_name, getToken, key, newToken) => {
+      const tokens = tokenResponse(1);
       answerWith(() => tokens);
 
-      let refresh: () => Promise<unknown> = async () => undefined;
       const Page = () => {
-        const auth = useKindeAuth();
+        // The functions that read tokens change with the tokens, so an effect
+        // that depends on the one it calls reads the new value.
+        const { [getToken]: readToken } = useKindeAuth();
         const [token, setToken] = useState<string>();
-        refresh = () => auth.refreshToken({ domain, clientId });
         useEffect(() => {
-          auth[getToken]().then(setToken);
-        }, [auth]);
+          readToken().then(setToken);
+        }, [readToken]);
         return <p>version {versionOf(token)}</p>;
       };
       renderApp(<Page />);
       expect(await screen.findByText("version 1")).toBeInTheDocument();
+      await settle();
 
-      tokens = nextTokens();
-      await act(async () => {
-        await refresh();
-      });
+      await act(() => store.setSessionItem(key, newToken));
       expect(await screen.findByText("version 2")).toBeInTheDocument();
     },
   );
@@ -263,6 +264,7 @@ describe("KindeProvider when an effect refreshes the token", () => {
     };
     renderApp(<Page />);
     expect(await screen.findByText("ada@example.com")).toBeInTheDocument();
+    await settle();
 
     tokens = tokenResponse(2, "countess@example.com");
     await act(async () => {

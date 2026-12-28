@@ -1077,6 +1077,26 @@ describe("step-up authentication", () => {
     );
   });
 
+  it("leaves navigation to a custom onSuccess after a step-up", async () => {
+    const popup = capturePopupHandler();
+    exchangeAuthCodeMock.mockResolvedValue({ success: true });
+    const onSuccess = vi.fn();
+    await renderProvider({ onSuccess });
+    await act(() => ctx!.stepUp({ acr: "mfa" }));
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+
+    const { state } = (
+      stepUpMock.mock.calls[0] as unknown as [string, { state: string }]
+    )[1];
+    await act(() => popup.handle!(new URLSearchParams({ code: "c", state })));
+
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    expect(onSuccess.mock.calls[0][1]).toMatchObject({
+      returnTo: "/settings/payouts?tab=bank",
+    });
+    expect(replaceStateSpy).not.toHaveBeenCalled();
+  });
+
   it("passes the domain to the authentication context helpers", async () => {
     await renderProvider();
 
@@ -1180,9 +1200,11 @@ describe("inline callbacks and popupOptions", () => {
     const state = Buffer.from(
       JSON.stringify({ kinde: { event: "login" } }),
     ).toString("base64url");
+    const latestContext = contexts.at(-1);
     await act(() => handleResult(new URLSearchParams({ code: "code", state })));
 
     expect(latestOnSuccess).toHaveBeenCalledTimes(1);
+    expect(latestOnSuccess.mock.calls[0][2]).toBe(latestContext);
     expect(firstOnSuccess).not.toHaveBeenCalled();
   });
 });
