@@ -181,6 +181,12 @@ type KindeProviderProps = {
 const defaultCallbacks: KindeCallbacks = {
   onSuccess: defaultOnRedirectCallback,
 };
+
+// Defaults live outside the component: a new object on every render would change
+// the context value on every render.
+const noCallbacks: KindeCallbacks = {};
+const noPopupOptions: PopupOptions = {};
+
 type KindeState = { event: AuthEvent };
 
 type StringProperties = {
@@ -196,6 +202,15 @@ type ProviderState = {
   user?: UserProfile;
   isAuthenticated: boolean;
   isLoading: boolean;
+};
+
+const isSameUser = (a?: UserProfile, b?: UserProfile): boolean => {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]) as Set<
+    keyof UserProfile
+  >;
+  return [...keys].every((key) => a[key] === b[key]);
 };
 
 const isSameOriginOpener = (): boolean => {
@@ -268,10 +283,10 @@ export const KindeProvider = ({
   domain,
   useInsecureForRefreshToken = false,
   redirectUri,
-  callbacks = {},
+  callbacks = noCallbacks,
   logoutUri,
   forceChildrenRender = false,
-  popupOptions = {},
+  popupOptions = noPopupOptions,
   store = storeState.memoryStorage,
   activityTimeout,
   refreshOnFocus = false,
@@ -311,6 +326,10 @@ export const KindeProvider = ({
 
   const [initStarted, setInitStarted] = useState(forceChildrenRender);
   const contextRef = useRef<KindeContextProps | null>(null);
+  const lastTokensRef = useRef<{
+    accessToken: unknown;
+    idToken: unknown;
+  } | null>(null);
 
   const setLoading = useCallback(
     (loading: boolean) => {
@@ -410,14 +429,29 @@ export const KindeProvider = ({
 
     const unsubscribe = store.subscribe(async () => {
       try {
-        const [authenticated, user] = await Promise.all([
+        const [authenticated, user, accessToken, idToken] = await Promise.all([
           isAuthenticated(),
           getUserProfile(),
+          store.getSessionItem(StorageKeys.accessToken),
+          store.getSessionItem(StorageKeys.idToken),
         ]);
+        const tokensChanged =
+          lastTokensRef.current?.accessToken !== accessToken ||
+          lastTokensRef.current?.idToken !== idToken;
+        lastTokensRef.current = { accessToken, idToken };
 
         if (authenticated && user) {
           enableActivityTracking();
-          setState((val) => ({ ...val, user, isAuthenticated: true }));
+          // Storage notifies on every write, even when no value changed. Keep
+          // the same state then: a new one changes the context value, and an
+          // app effect that depends on it and refreshes the token would run
+          // again and again. New tokens still update the context, so apps can
+          // read them.
+          setState((val) =>
+            !tokensChanged && val.isAuthenticated && isSameUser(val.user, user)
+              ? val
+              : { ...val, user, isAuthenticated: true },
+          );
         } else {
           disableActivityTracking();
           setState((val) => ({
@@ -922,12 +956,8 @@ export const KindeProvider = ({
         });
         window.location.href = result.url.toString();
       },
-      refreshToken: async (
-        ...args: Parameters<typeof refreshToken>
-      ): ReturnType<typeof refreshToken> => {
-        const result = await refreshToken(...args);
-        return result;
-      },
+      // Not wrapped, so it is the same function on every render.
+      refreshToken,
       ...state,
     };
   }, [state, login, logout, register, stepUp, domain, clientId, redirectUri]);
