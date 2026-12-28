@@ -15,13 +15,22 @@ const redirectUri = "http://localhost:3000/callback";
 const encode = (value: object) =>
   Buffer.from(JSON.stringify(value)).toString("base64url");
 
-const tokenResponse = (version: number, email = "ada@example.com") => {
+const tokenResponse = (
+  version: number,
+  email = "ada@example.com",
+  idTokenVersion = version,
+) => {
   const exp = Math.floor(Date.now() / 1000) + 3600;
   const jwt = (claims: object) =>
-    `${encode({ alg: "RS256", typ: "JWT" })}.${encode({ sub: "user_1", exp, version, ...claims })}.signature`;
+    `${encode({ alg: "RS256", typ: "JWT" })}.${encode({ sub: "user_1", exp, ...claims })}.signature`;
   return {
-    access_token: jwt({}),
-    id_token: jwt({ email, given_name: "Ada", family_name: "Lovelace" }),
+    access_token: jwt({ version }),
+    id_token: jwt({
+      version: idTokenVersion,
+      email,
+      given_name: "Ada",
+      family_name: "Lovelace",
+    }),
     refresh_token: `refresh.${version}`,
     expires_in: 3600,
   };
@@ -29,6 +38,13 @@ const tokenResponse = (version: number, email = "ada@example.com") => {
 
 // Many short waits: React holds updates back until an act() ends, so one long
 // wait would hide a loop.
+// An effect that loops stops here, so a failing test cannot disturb the others.
+const maxEffectRuns = 20;
+
+const versionOf = (token?: string) =>
+  token &&
+  JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString()).version;
+
 const settle = async () => {
   for (let i = 0; i < 40; i++) {
     await act(async () => {
@@ -96,39 +112,95 @@ describe("KindeProvider when an effect refreshes the token", () => {
     expect(fetchMock).toHaveBeenCalledTimes(settled);
   });
 
-  it("stops when the refresh callback re-renders the provider's parent", async () => {
-    const tokens = tokenResponse(1);
-    answerWith(() => tokens);
+  it.each([
+    ["default props", () => ({})],
+    ["inline callbacks", () => ({ callbacks: { onError: () => {} } })],
+    ["inline popupOptions", () => ({ popupOptions: { width: 600 } })],
+  ])(
+    "stops when the refresh callback re-renders the provider's parent, with %s",
+    async (_name, inlineProps) => {
+      const tokens = tokenResponse(1);
+      answerWith(() => tokens);
 
-    const Page = ({ onRefresh }: { onRefresh: () => void }) => {
-      const auth = useKindeAuth();
-      useEffect(() => {
-        if (!auth.isLoading && auth.isAuthenticated) {
+      let effectRuns = 0;
+      const Page = ({ onRefresh }: { onRefresh: () => void }) => {
+        const auth = useKindeAuth();
+        useEffect(() => {
+          if (auth.isLoading || !auth.isAuthenticated) return;
+          if (++effectRuns > maxEffectRuns) return;
           auth.refreshToken({ domain, clientId, onRefresh });
-        }
-      }, [auth, onRefresh]);
-      return <p>{auth.user?.email}</p>;
+        }, [auth, onRefresh]);
+        return <p>{auth.user?.email}</p>;
+      };
+      const App = () => {
+        const [, setCount] = useState(0);
+        const [onRefresh] = useState(() => () => setCount((n) => n + 1));
+        return (
+          <KindeProvider
+            clientId={clientId}
+            domain={domain}
+            redirectUri={redirectUri}
+            store={store}
+            forceChildrenRender
+            {...inlineProps()}
+          >
+            <Page onRefresh={onRefresh} />
+          </KindeProvider>
+        );
+      };
+      render(<App />);
+
+      expect(await screen.findByText("ada@example.com")).toBeInTheDocument();
+      await settle();
+      expect(effectRuns).toBeGreaterThanOrEqual(1);
+      expect(effectRuns).toBeLessThanOrEqual(2);
+    },
+  );
+
+  it("keeps the same user when new tokens hold the same profile", async () => {
+    let version = 0;
+    answerWith(() => tokenResponse(++version));
+
+    let effectRuns = 0;
+    const Page = () => {
+      const { user, refreshToken } = useKindeAuth();
+      useEffect(() => {
+        if (!user || ++effectRuns > maxEffectRuns) return;
+        refreshToken({ domain, clientId });
+      }, [user, refreshToken]);
+      return <p>{user?.email}</p>;
     };
-    const App = () => {
-      const [, setCount] = useState(0);
-      const [onRefresh] = useState(() => () => setCount((n) => n + 1));
-      return (
-        <KindeProvider
-          clientId={clientId}
-          domain={domain}
-          redirectUri={redirectUri}
-          store={store}
-          forceChildrenRender
-        >
-          <Page onRefresh={onRefresh} />
-        </KindeProvider>
-      );
-    };
-    render(<App />);
+    renderApp(<Page />);
 
     expect(await screen.findByText("ada@example.com")).toBeInTheDocument();
     await settle();
-    expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(3);
+    expect(effectRuns).toBe(1);
+  });
+
+  // Apps read claims again when the context changes, so this is intended. It
+  // also means that this effect only stops when the tokens stop changing.
+  it("runs an effect on the whole context again for each set of new tokens", async () => {
+    const lastVersion = 5;
+    let version = 0;
+    const last = tokenResponse(lastVersion);
+    answerWith(() => (++version < lastVersion ? tokenResponse(version) : last));
+
+    let effectRuns = 0;
+    const Page = () => {
+      const auth = useKindeAuth();
+      useEffect(() => {
+        if (auth.isLoading || !auth.isAuthenticated) return;
+        if (++effectRuns > maxEffectRuns) return;
+        auth.refreshToken({ domain, clientId });
+      }, [auth]);
+      return <p>{auth.user?.email}</p>;
+    };
+    renderApp(<Page />);
+
+    expect(await screen.findByText("ada@example.com")).toBeInTheDocument();
+    await settle();
+    expect(effectRuns).toBeGreaterThanOrEqual(lastVersion);
+    expect(effectRuns).toBeLessThanOrEqual(lastVersion + 1);
   });
 
   it("keeps refreshToken stable, even when the refresh returns new tokens", async () => {
@@ -149,36 +221,35 @@ describe("KindeProvider when an effect refreshes the token", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("still tells the app when a refresh returns new tokens for the same user", async () => {
-    let version = 1;
-    answerWith(() => tokenResponse(version));
+  it.each([
+    ["access", "getAccessToken", () => tokenResponse(2, undefined, 1)],
+    ["ID", "getIdToken", () => tokenResponse(1, undefined, 2)],
+  ] as const)(
+    "still tells the app when only the %s token changes",
+    async (_name, getToken, nextTokens) => {
+      let tokens = tokenResponse(1);
+      answerWith(() => tokens);
 
-    let refresh: () => Promise<unknown> = async () => undefined;
-    const Page = () => {
-      const auth = useKindeAuth();
-      const [token, setToken] = useState<string>();
-      refresh = () => auth.refreshToken({ domain, clientId });
-      useEffect(() => {
-        auth.getAccessToken().then(setToken);
-      }, [auth]);
-      const claims = token?.split(".")[1];
-      return (
-        <p>
-          version{" "}
-          {claims &&
-            JSON.parse(Buffer.from(claims, "base64url").toString()).version}
-        </p>
-      );
-    };
-    renderApp(<Page />);
-    expect(await screen.findByText("version 1")).toBeInTheDocument();
+      let refresh: () => Promise<unknown> = async () => undefined;
+      const Page = () => {
+        const auth = useKindeAuth();
+        const [token, setToken] = useState<string>();
+        refresh = () => auth.refreshToken({ domain, clientId });
+        useEffect(() => {
+          auth[getToken]().then(setToken);
+        }, [auth]);
+        return <p>version {versionOf(token)}</p>;
+      };
+      renderApp(<Page />);
+      expect(await screen.findByText("version 1")).toBeInTheDocument();
 
-    version = 2;
-    await act(async () => {
-      await refresh();
-    });
-    expect(await screen.findByText("version 2")).toBeInTheDocument();
-  });
+      tokens = nextTokens();
+      await act(async () => {
+        await refresh();
+      });
+      expect(await screen.findByText("version 2")).toBeInTheDocument();
+    },
+  );
 
   it("updates the user when a refresh changes the profile", async () => {
     let tokens = tokenResponse(1);

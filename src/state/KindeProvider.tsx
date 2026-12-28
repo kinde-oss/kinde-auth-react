@@ -182,11 +182,6 @@ const defaultCallbacks: KindeCallbacks = {
   onSuccess: defaultOnRedirectCallback,
 };
 
-// Defaults live outside the component: a new object on every render would change
-// the context value on every render.
-const noCallbacks: KindeCallbacks = {};
-const noPopupOptions: PopupOptions = {};
-
 type KindeState = { event: AuthEvent };
 
 type StringProperties = {
@@ -212,6 +207,17 @@ const isSameUser = (a?: UserProfile, b?: UserProfile): boolean => {
   >;
   return [...keys].every((key) => a[key] === b[key]);
 };
+
+// Keeps the same user object when the profile is the same, so effects that
+// depend on `user` only run when it changes.
+const signedInState = (
+  state: ProviderState,
+  user: UserProfile,
+): ProviderState => ({
+  ...state,
+  user: isSameUser(state.user, user) ? state.user : user,
+  isAuthenticated: true,
+});
 
 const isSameOriginOpener = (): boolean => {
   try {
@@ -283,10 +289,10 @@ export const KindeProvider = ({
   domain,
   useInsecureForRefreshToken = false,
   redirectUri,
-  callbacks = noCallbacks,
+  callbacks = {},
   logoutUri,
   forceChildrenRender = false,
-  popupOptions = noPopupOptions,
+  popupOptions = {},
   store = storeState.memoryStorage,
   activityTimeout,
   refreshOnFocus = false,
@@ -309,10 +315,16 @@ export const KindeProvider = ({
   const invitationCodeRef = useRef(invitationSnapshot.invitationCode);
   const [isInvitationRedirectPending, setIsInvitationRedirectPending] =
     useState(() => invitationSnapshot.redirectPending);
-  const mergedCallbacks = useMemo(
-    () => ({ ...defaultCallbacks, ...callbacks }),
-    [callbacks],
-  );
+  // Apps often pass these props inline, so they are new objects on every render.
+  // The functions below read the latest ones from here instead of depending on
+  // them, which would change the context value on every render.
+  const latestProps = {
+    callbacks: { ...defaultCallbacks, ...callbacks },
+    hasOnSuccess: Boolean(callbacks.onSuccess),
+    popupOptions,
+  };
+  const latestPropsRef = useRef(latestProps);
+  latestPropsRef.current = latestProps;
 
   // Track if activity tracking is currently enabled
   const [isActivityTrackingEnabled, setIsActivityTrackingEnabled] =
@@ -450,7 +462,7 @@ export const KindeProvider = ({
           setState((val) =>
             !tokensChanged && val.isAuthenticated && isSameUser(val.user, user)
               ? val
-              : { ...val, user, isAuthenticated: true },
+              : signedInState(val, user),
           );
         } else {
           disableActivityTracking();
@@ -484,6 +496,15 @@ export const KindeProvider = ({
 
   const initRef = useRef(false);
   const redirectInitiatedRef = useRef(false);
+
+  // A popup can finish after more renders, so use the latest version then.
+  const processAuthResultRef =
+    useRef<(searchParams: URLSearchParams) => Promise<void>>(undefined);
+  const handleAuthResult = useCallback(
+    async (searchParams: URLSearchParams) =>
+      processAuthResultRef.current?.(searchParams),
+    [],
+  );
 
   // Rejects when the authorization URL can't be built. The invitation flow
   // relies on that rejection; the public `login` reports it through onError.
@@ -526,8 +547,8 @@ export const KindeProvider = ({
       try {
         navigateToKinde({
           url: authUrl.url.toString(),
-          popupOptions,
-          handleResult: processAuthResult,
+          popupOptions: latestPropsRef.current.popupOptions,
+          handleResult: handleAuthResult,
         });
       } catch (error) {
         setLoading(false);
@@ -535,7 +556,7 @@ export const KindeProvider = ({
           console.error("Login error (context unavailable):", error);
           return;
         }
-        mergedCallbacks.onError?.(
+        latestPropsRef.current.callbacks.onError?.(
           {
             error: "ERR_POPUP",
             errorDescription: (error as Error).message,
@@ -545,16 +566,7 @@ export const KindeProvider = ({
         );
       }
     },
-    [
-      audience,
-      clientId,
-      redirectUri,
-      popupOptions,
-      mergedCallbacks,
-      domain,
-      scope,
-      setLoading,
-    ],
+    [audience, clientId, redirectUri, domain, scope, setLoading],
   );
 
   const login = useCallback(
@@ -568,7 +580,7 @@ export const KindeProvider = ({
         if (!contextRef.current) {
           return;
         }
-        mergedCallbacks.onError?.(
+        latestPropsRef.current.callbacks.onError?.(
           {
             error: "ERR_LOGIN",
             errorDescription:
@@ -579,7 +591,7 @@ export const KindeProvider = ({
         );
       }
     },
-    [startLogin, mergedCallbacks],
+    [startLogin],
   );
 
   // Handle invitation_code redirect after mount (login triggers navigation / popup)
@@ -601,7 +613,7 @@ export const KindeProvider = ({
             error,
           );
         } else {
-          mergedCallbacks.onError?.(
+          latestPropsRef.current.callbacks.onError?.(
             {
               error: "ERR_INVITATION_REDIRECT",
               errorDescription:
@@ -615,7 +627,7 @@ export const KindeProvider = ({
         setIsInvitationRedirectPending(false);
       });
     }
-  }, [startLogin, isInvitationRedirectPending, mergedCallbacks]); // Include startLogin to ensure it's ready when it becomes available
+  }, [startLogin, isInvitationRedirectPending]); // Include startLogin to ensure it's ready when it becomes available
 
   const register = useCallback(
     async (
@@ -650,8 +662,8 @@ export const KindeProvider = ({
         try {
           navigateToKinde({
             url: authUrl.url.toString(),
-            popupOptions,
-            handleResult: processAuthResult,
+            popupOptions: latestPropsRef.current.popupOptions,
+            handleResult: handleAuthResult,
           });
         } catch (error) {
           setLoading(false);
@@ -659,7 +671,7 @@ export const KindeProvider = ({
             console.error("Register error (context unavailable):", error);
             return;
           }
-          mergedCallbacks.onError?.(
+          latestPropsRef.current.callbacks.onError?.(
             {
               error: "ERR_POPUP",
               errorDescription: (error as Error).message,
@@ -674,7 +686,7 @@ export const KindeProvider = ({
         if (!contextRef.current) {
           return;
         }
-        mergedCallbacks.onError?.(
+        latestPropsRef.current.callbacks.onError?.(
           {
             error: "ERR_REGISTER",
             errorDescription: String(error),
@@ -684,15 +696,7 @@ export const KindeProvider = ({
         );
       }
     },
-    [
-      redirectUri,
-      popupOptions,
-      mergedCallbacks,
-      audience,
-      clientId,
-      domain,
-      setLoading,
-    ],
+    [redirectUri, audience, clientId, domain, setLoading],
   );
 
   const stepUp = useCallback(
@@ -742,13 +746,13 @@ export const KindeProvider = ({
       try {
         await navigateToKinde({
           url: authUrl.url.toString(),
-          popupOptions,
-          handleResult: processAuthResult,
+          popupOptions: latestPropsRef.current.popupOptions,
+          handleResult: handleAuthResult,
         });
       } catch (error) {
         setLoading(false);
         if (contextRef.current) {
-          mergedCallbacks.onError?.(
+          latestPropsRef.current.callbacks.onError?.(
             {
               error: "ERR_POPUP",
               errorDescription: (error as Error).message,
@@ -761,16 +765,7 @@ export const KindeProvider = ({
         throw error;
       }
     },
-    [
-      audience,
-      clientId,
-      redirectUri,
-      popupOptions,
-      mergedCallbacks,
-      domain,
-      scope,
-      setLoading,
-    ],
+    [audience, clientId, redirectUri, domain, scope, setLoading],
   );
 
   const logout = useCallback(
@@ -813,7 +808,7 @@ export const KindeProvider = ({
         try {
           await navigateToKinde({
             url: `${domain}/logout?${params.toString()}`,
-            popupOptions,
+            popupOptions: latestPropsRef.current.popupOptions,
             handleResult: async () => {
               setLoading(false);
             },
@@ -824,7 +819,7 @@ export const KindeProvider = ({
             console.error("Logout error (context unavailable):", error);
             return;
           }
-          mergedCallbacks.onError?.(
+          latestPropsRef.current.callbacks.onError?.(
             {
               error: "ERR_POPUP",
               errorDescription: (error as Error).message,
@@ -839,7 +834,7 @@ export const KindeProvider = ({
         if (!contextRef.current) {
           return;
         }
-        mergedCallbacks.onError?.(
+        latestPropsRef.current.callbacks.onError?.(
           {
             error: "ERR_LOGOUT",
             errorDescription: String(error),
@@ -849,7 +844,7 @@ export const KindeProvider = ({
         );
       }
     },
-    [store, popupOptions, mergedCallbacks, logoutUri, domain, setLoading],
+    [store, logoutUri, domain, setLoading],
   );
 
   const contextValue = useMemo((): KindeContextProps => {
@@ -967,11 +962,15 @@ export const KindeProvider = ({
 
   const onRefresh = useCallback(
     (data: RefreshTokenResult): void => {
-      if (mergedCallbacks.onEvent) {
-        mergedCallbacks.onEvent(AuthEvent.tokenRefreshed, data, contextValue);
+      if (latestPropsRef.current.callbacks.onEvent) {
+        latestPropsRef.current.callbacks.onEvent(
+          AuthEvent.tokenRefreshed,
+          data,
+          contextValue,
+        );
       }
-      if (!data.success && mergedCallbacks.onError) {
-        mergedCallbacks.onError(
+      if (!data.success && latestPropsRef.current.callbacks.onError) {
+        latestPropsRef.current.callbacks.onError(
           {
             error: "ERR_REFRESH_TOKEN",
             errorDescription: data.error ?? "Token refresh failed",
@@ -981,7 +980,7 @@ export const KindeProvider = ({
         );
       }
     },
-    [mergedCallbacks, contextValue],
+    [contextValue],
   );
 
   // Function to process authentication result from popup
@@ -993,7 +992,7 @@ export const KindeProvider = ({
         try {
           decoded = base64UrlDecode(rawState);
         } catch (decodeError) {
-          mergedCallbacks.onError?.(
+          latestPropsRef.current.callbacks.onError?.(
             {
               error: "ERR_STATE_DECODE",
               errorDescription: `Invalid state parameter: ${String(decodeError)}`,
@@ -1013,7 +1012,7 @@ export const KindeProvider = ({
           );
         } catch (error) {
           console.error("Error parsing state:", error);
-          mergedCallbacks.onError?.(
+          latestPropsRef.current.callbacks.onError?.(
             {
               error: "ERR_STATE_PARSE",
               errorDescription: String(error),
@@ -1037,8 +1036,8 @@ export const KindeProvider = ({
           if (codeResponse.success) {
             const user = await getUserProfile();
             if (user) {
-              setState((val) => ({ ...val, user, isAuthenticated: true }));
-              mergedCallbacks.onSuccess?.(
+              setState((val) => signedInState(val, user));
+              latestPropsRef.current.callbacks.onSuccess?.(
                 user,
                 {
                   ...returnedState,
@@ -1046,8 +1045,8 @@ export const KindeProvider = ({
                 },
                 contextValue,
               );
-              if (mergedCallbacks.onEvent) {
-                mergedCallbacks.onEvent(
+              if (latestPropsRef.current.callbacks.onEvent) {
+                latestPropsRef.current.callbacks.onEvent(
                   kindeState.event,
                   {
                     ...returnedState,
@@ -1061,7 +1060,7 @@ export const KindeProvider = ({
               // navigates itself.
               if (
                 kindeState.event === AuthEvent.stepUp &&
-                !callbacks.onSuccess
+                !latestPropsRef.current.hasOnSuccess
               ) {
                 const returnTo = toSameOriginPath(returnedState.returnTo);
                 if (returnTo) {
@@ -1072,7 +1071,7 @@ export const KindeProvider = ({
               }
             }
           } else {
-            mergedCallbacks.onError?.(
+            latestPropsRef.current.callbacks.onError?.(
               {
                 error: "ERR_CODE_EXCHANGE",
                 errorDescription: codeResponse.error,
@@ -1088,7 +1087,7 @@ export const KindeProvider = ({
             error instanceof UnmetAuthenticationRequirementsError ||
             error instanceof LoginRequiredError
           ) {
-            mergedCallbacks.onError?.(
+            latestPropsRef.current.callbacks.onError?.(
               {
                 error: error.error,
                 errorDescription: error.errorDescription,
@@ -1098,7 +1097,7 @@ export const KindeProvider = ({
               contextValue,
             );
           } else {
-            mergedCallbacks.onError?.(
+            latestPropsRef.current.callbacks.onError?.(
               {
                 error: "ERR_POPUP_AUTH",
                 errorDescription: String(error),
@@ -1127,14 +1126,14 @@ export const KindeProvider = ({
       clientId,
       redirectUri,
       onRefresh,
-      mergedCallbacks,
-      callbacks.onSuccess,
       contextValue,
       setLoading,
       forceChildrenRender,
       setIsInvitationRedirectPending,
     ],
   );
+
+  processAuthResultRef.current = processAuthResult;
 
   const handleFocus = useCallback(() => {
     if (
@@ -1154,7 +1153,7 @@ export const KindeProvider = ({
         })
         .catch((error) => {
           console.error("Error refreshing token:", error);
-          mergedCallbacks.onError?.(
+          latestPropsRef.current.callbacks.onError?.(
             {
               error: "ERR_REFRESH_TOKEN",
               errorDescription:
@@ -1171,7 +1170,6 @@ export const KindeProvider = ({
     clientId,
     onRefresh,
     refreshOnFocus,
-    mergedCallbacks,
     contextValue,
   ]);
 
@@ -1209,7 +1207,7 @@ export const KindeProvider = ({
         // `checkAuth` resolves (it does not throw) with `{ success: false, error }`
         // when a token refresh fails, so surface that through `onError`.
         if (checkAuthResult && !checkAuthResult.success) {
-          mergedCallbacks.onError?.(
+          latestPropsRef.current.callbacks.onError?.(
             {
               error: "ERR_CHECK_AUTH",
               errorDescription:
@@ -1221,7 +1219,7 @@ export const KindeProvider = ({
         }
       } catch (err) {
         console.warn("checkAuth failed:", err);
-        mergedCallbacks.onError?.(
+        latestPropsRef.current.callbacks.onError?.(
           {
             error: "ERR_CHECK_AUTH",
             errorDescription: err instanceof Error ? err.message : String(err),
@@ -1273,11 +1271,7 @@ export const KindeProvider = ({
           try {
             const user = await getUserProfile();
             if (user) {
-              setState((val: ProviderState) => ({
-                ...val,
-                user,
-                isAuthenticated: true,
-              }));
+              setState((val: ProviderState) => signedInState(val, user));
             }
           } catch (error) {
             console.warn("Error getting user profile", error);
@@ -1324,11 +1318,7 @@ export const KindeProvider = ({
       try {
         const user = await getUserProfile();
         if (user) {
-          setState((val: ProviderState) => ({
-            ...val,
-            user,
-            isAuthenticated: true,
-          }));
+          setState((val: ProviderState) => signedInState(val, user));
         }
       } catch (error) {
         console.warn("Error getting user profile", error);
@@ -1344,7 +1334,6 @@ export const KindeProvider = ({
     clientId,
     domain,
     redirectUri,
-    mergedCallbacks,
     contextValue,
     onRefresh,
     login,

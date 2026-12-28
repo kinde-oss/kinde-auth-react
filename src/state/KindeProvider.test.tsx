@@ -1112,3 +1112,77 @@ describe("step-up authentication", () => {
     );
   });
 });
+
+describe("inline callbacks and popupOptions", () => {
+  const originalLocation = window.location;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    checkAuthMock.mockReset().mockResolvedValue({ success: true } as never);
+    getUserProfileMock.mockReset().mockResolvedValue(undefined);
+    navigateToKindeMock.mockReset();
+    exchangeAuthCodeMock.mockReset().mockResolvedValue({ success: true });
+    Object.defineProperty(window, "location", {
+      value: {
+        origin: "http://localhost:3000",
+        href: "http://localhost:3000/",
+        pathname: "/",
+        search: "",
+      },
+      writable: true,
+      configurable: true,
+    });
+  });
+
+  afterEach(() => {
+    Object.defineProperty(window, "location", {
+      value: originalLocation,
+      writable: true,
+      configurable: true,
+    });
+  });
+
+  it("keeps the context functions stable and uses the latest props", async () => {
+    const contexts: KindeContextProps[] = [];
+    const Consumer = () => {
+      contexts.push(useContext(KindeContext) as KindeContextProps);
+      return null;
+    };
+    const app = (onSuccess: () => void, width: number) => (
+      <KindeProvider
+        clientId="client"
+        domain="https://example.com"
+        redirectUri="http://localhost:3000/callback"
+        callbacks={{ onSuccess }}
+        popupOptions={{ width }}
+        forceChildrenRender
+      >
+        <Consumer />
+      </KindeProvider>
+    );
+    const firstOnSuccess = vi.fn();
+    const latestOnSuccess = vi.fn();
+    const { rerender } = render(app(firstOnSuccess, 100));
+    await waitFor(() => expect(contexts.at(-1)?.isLoading).toBe(false));
+
+    const before = contexts.at(-1)!;
+    rerender(app(firstOnSuccess, 200));
+    const after = contexts.at(-1)!;
+    expect(after).toBe(before);
+
+    await act(() => before.login());
+    const { popupOptions, handleResult } = navigateToKindeMock.mock.calls[0][0];
+    expect(popupOptions).toEqual({ width: 200 });
+
+    // The callbacks change while the popup is open.
+    rerender(app(latestOnSuccess, 200));
+    getUserProfileMock.mockResolvedValue({ id: "user_1" } as never);
+    const state = Buffer.from(
+      JSON.stringify({ kinde: { event: "login" } }),
+    ).toString("base64url");
+    await act(() => handleResult(new URLSearchParams({ code: "code", state })));
+
+    expect(latestOnSuccess).toHaveBeenCalledTimes(1);
+    expect(firstOnSuccess).not.toHaveBeenCalled();
+  });
+});
